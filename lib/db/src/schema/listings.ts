@@ -1,4 +1,4 @@
-import { pgTable, serial, text, numeric, timestamp, integer } from "drizzle-orm/pg-core";
+import { pgTable, serial, text, numeric, timestamp, integer, boolean } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
@@ -39,3 +39,16 @@ export type Listing = typeof listingsTable.$inferSelect;
 export const insertScrapeJobSchema = createInsertSchema(scrapeJobsTable).omit({ id: true });
 export type InsertScrapeJob = z.infer<typeof insertScrapeJobSchema>;
 export type ScrapeJob = typeof scrapeJobsTable.$inferSelect;
+
+export const usersTable = pgTable("users", {
+  id: serial("id").primaryKey(),
+  email: text("email").notNull().unique(),
+  isSubscribed: boolean("is_subscribed").notNull().default(false),
+  subscribedAt: timestamp("subscribed_at"),
+  lastLoginAt: timestamp("last_login_at").notNull().defaultNow(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const insertUserSchema = createInsertSchema(usersTable).omit({ id: true, createdAt: true, lastLoginAt: true });
+export type InsertUser = z.infer<typeof insertUserSchema>;
+export type User = typeof usersTable.$inferSelect;
