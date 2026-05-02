@@ -3,28 +3,46 @@ import { db } from "@workspace/db";
 import { scrapeJobsTable } from "@workspace/db";
 import { eq, desc } from "drizzle-orm";
 import { runScrapeJob } from "../lib/flippa-scraper";
+import {
+  getActiveScheduledJobId,
+  setActiveScheduledJobId,
+  getNextRunTime,
+} from "../lib/scheduler";
 
 const router = Router();
 
-let activeScrapeJobId: number | null = null;
+let manualJobId: number | null = null;
+
+function isAnyJobActive() {
+  return manualJobId !== null || getActiveScheduledJobId() !== null;
+}
 
 router.post("/scrape", async (req, res) => {
-  if (activeScrapeJobId !== null) {
-    const [activeJob] = await db
-      .select()
-      .from(scrapeJobsTable)
-      .where(eq(scrapeJobsTable.id, activeScrapeJobId))
-      .limit(1);
+  if (isAnyJobActive()) {
+    const activeId = manualJobId ?? getActiveScheduledJobId();
+    if (activeId !== null) {
+      const [activeJob] = await db
+        .select()
+        .from(scrapeJobsTable)
+        .where(eq(scrapeJobsTable.id, activeId))
+        .limit(1);
 
-    if (activeJob && (activeJob.status === "running" || activeJob.status === "pending")) {
-      res.status(409).json({ error: "A scrape job is already running" });
-      return;
+      if (
+        activeJob &&
+        (activeJob.status === "running" || activeJob.status === "pending")
+      ) {
+        res.status(409).json({ error: "A scrape job is already running" });
+        return;
+      }
     }
-    activeScrapeJobId = null;
+    manualJobId = null;
+    setActiveScheduledJobId(null);
   }
 
-  const maxPages = typeof req.body?.maxPages === "number" ? req.body.maxPages : 5;
-  const category = typeof req.body?.category === "string" ? req.body.category : undefined;
+  const maxPages =
+    typeof req.body?.maxPages === "number" ? req.body.maxPages : 5;
+  const category =
+    typeof req.body?.category === "string" ? req.body.category : undefined;
 
   try {
     const [job] = await db
@@ -32,17 +50,16 @@ router.post("/scrape", async (req, res) => {
       .values({ status: "pending" })
       .returning();
 
-    activeScrapeJobId = job.id;
-
+    manualJobId = job.id;
     res.json(serializeJob(job));
 
     setImmediate(() => {
       runScrapeJob(job.id, maxPages, category)
         .then(() => {
-          activeScrapeJobId = null;
+          manualJobId = null;
         })
         .catch(() => {
-          activeScrapeJobId = null;
+          manualJobId = null;
         });
     });
   } catch (err) {
@@ -69,6 +86,13 @@ router.get("/scrape/status", async (req, res) => {
     req.log.error({ err }, "Failed to get scrape status");
     res.status(500).json({ error: "Internal server error" });
   }
+});
+
+router.get("/scrape/schedule", (_req, res) => {
+  res.json({
+    intervalHours: 8,
+    nextRunAt: getNextRunTime().toISOString(),
+  });
 });
 
 function serializeJob(job: typeof scrapeJobsTable.$inferSelect) {
