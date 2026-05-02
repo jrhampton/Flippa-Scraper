@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "Flippa Listings Dashboard"
+version = "1.0.0"
+id = "artifacts/flippa-dashboard"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 19410
+
+[services.development]
+run = "pnpm --filter @workspace/flippa-dashboard run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/flippa-dashboard", "run", "build" ]
+publicDir = "artifacts/flippa-dashboard/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "19410"
+BASE_PATH = "/"

@@ -3,13 +3,17 @@ info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: Flippa scraper API
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: listings
+    description: Flippa listing operations
+  - name: scrape
+    description: Scraping operations
 paths:
   /healthz:
     get:
@@ -24,6 +28,139 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /listings:
+    get:
+      operationId: listListings
+      tags: [listings]
+      summary: Get all listings
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: category
+          in: query
+          schema:
+            type: string
+        - name: type
+          in: query
+          schema:
+            type: string
+        - name: minPrice
+          in: query
+          schema:
+            type: number
+        - name: maxPrice
+          in: query
+          schema:
+            type: number
+        - name: search
+          in: query
+          schema:
+            type: string
+        - name: sortBy
+          in: query
+          schema:
+            type: string
+            enum: [price_asc, price_desc, newest, oldest]
+            default: newest
+      responses:
+        "200":
+          description: List of listings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListingsPage"
+
+  /listings/stats:
+    get:
+      operationId: getListingsStats
+      tags: [listings]
+      summary: Get listing statistics
+      responses:
+        "200":
+          description: Stats summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListingsStats"
+
+  /listings/{id}:
+    get:
+      operationId: getListing
+      tags: [listings]
+      summary: Get a single listing
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Listing detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Listing"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /scrape:
+    post:
+      operationId: triggerScrape
+      tags: [scrape]
+      summary: Trigger a scrape job
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScrapeOptions"
+      responses:
+        "200":
+          description: Scrape job started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScrapeJob"
+        "409":
+          description: Scrape already running
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /scrape/status:
+    get:
+      operationId: getScrapeStatus
+      tags: [scrape]
+      summary: Get latest scrape job status
+      responses:
+        "200":
+          description: Latest scrape job
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScrapeJob"
+        "404":
+          description: No scrape jobs yet
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +171,160 @@ components:
       required:
         - status
 
+    Listing:
+      type: object
+      properties:
+        id:
+          type: integer
+        flippaId:
+          type: string
+        title:
+          type: string
+        url:
+          type: string
+        listingUrl:
+          type: string
+        askingPrice:
+          type: number
+          nullable: true
+        category:
+          type: string
+          nullable: true
+        listingType:
+          type: string
+          nullable: true
+        monthlyRevenue:
+          type: number
+          nullable: true
+        monthlyProfit:
+          type: number
+          nullable: true
+        monthlyPageviews:
+          type: number
+          nullable: true
+        monetization:
+          type: string
+          nullable: true
+        description:
+          type: string
+          nullable: true
+        imageUrl:
+          type: string
+          nullable: true
+        businessAge:
+          type: string
+          nullable: true
+        listedAt:
+          type: string
+          nullable: true
+        scrapedAt:
+          type: string
+      required:
+        - id
+        - flippaId
+        - title
+        - url
+        - listingUrl
+        - scrapedAt
+
+    ListingsPage:
+      type: object
+      properties:
+        listings:
+          type: array
+          items:
+            $ref: "#/components/schemas/Listing"
+        total:
+          type: integer
+        page:
+          type: integer
+        limit:
+          type: integer
+        totalPages:
+          type: integer
+      required:
+        - listings
+        - total
+        - page
+        - limit
+        - totalPages
+
+    ListingsStats:
+      type: object
+      properties:
+        totalListings:
+          type: integer
+        avgPrice:
+          type: number
+          nullable: true
+        maxPrice:
+          type: number
+          nullable: true
+        minPrice:
+          type: number
+          nullable: true
+        categoryBreakdown:
+          type: array
+          items:
+            type: object
+            properties:
+              category:
+                type: string
+                nullable: true
+              count:
+                type: integer
+            required:
+              - count
+        lastScraped:
+          type: string
+          nullable: true
+        totalRevenue:
+          type: number
+          nullable: true
+      required:
+        - totalListings
+        - categoryBreakdown
+
+    ScrapeOptions:
+      type: object
+      properties:
+        maxPages:
+          type: integer
+          default: 5
+        category:
+          type: string
+
+    ScrapeJob:
+      type: object
+      properties:
+        id:
+          type: integer
+        status:
+          type: string
+          enum: [pending, running, completed, failed]
+        startedAt:
+          type: string
+          nullable: true
+        completedAt:
+          type: string
+          nullable: true
+        listingsFound:
+          type: integer
+          nullable: true
+        listingsNew:
+          type: integer
+          nullable: true
+        error:
+          type: string
+          nullable: true
+      required:
+        - id
+        - status
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+        - error
