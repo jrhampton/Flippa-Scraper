@@ -1,64 +1,41 @@
-import axios from "axios";
+import axios, { type AxiosInstance } from "axios";
 import * as cheerio from "cheerio";
 import { db } from "@workspace/db";
 import { listingsTable, scrapeJobsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { logger } from "./logger";
 import { gunzipSync } from "zlib";
-import puppeteer, { type Browser, type Page } from "puppeteer";
-import os from "os";
-import path from "path";
 
 const SITEMAP_INDEX_URL =
   "http://flippa-filestore-production.s3.amazonaws.com/sitemaps/sitemap.xml.gz";
 
 const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36";
 
-// Resolve Chromium binary — Puppeteer installs it into ~/.cache/puppeteer
-function findChromiumExec(): string | undefined {
-  const cacheDir = path.join(os.homedir(), ".cache", "puppeteer");
-  try {
-    const { readdirSync } = require("fs");
-    const chromeDir = path.join(cacheDir, "chrome");
-    const builds = readdirSync(chromeDir) as string[];
-    for (const build of builds.sort().reverse()) {
-      const exec = path.join(
-        chromeDir,
-        build,
-        "chrome-linux64",
-        "chrome",
-      );
-      try {
-        require("fs").accessSync(exec);
-        return exec;
-      } catch {
-        // try next
-      }
-    }
-  } catch {
-    // not found
-  }
-  return undefined;
+const BROWSER_HEADERS = {
+  "User-Agent": USER_AGENT,
+  Accept:
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+  "Accept-Encoding": "gzip, deflate, br",
+  "Cache-Control": "max-age=0",
+  "Sec-Ch-Ua":
+    '"Not A(Brand";v="99", "Google Chrome";v="121", "Chromium";v="121"',
+  "Sec-Ch-Ua-Mobile": "?0",
+  "Sec-Ch-Ua-Platform": '"macOS"',
+  "Sec-Fetch-Dest": "document",
+  "Sec-Fetch-Mode": "navigate",
+  "Sec-Fetch-Site": "none",
+  "Sec-Fetch-User": "?1",
+  "Upgrade-Insecure-Requests": "1",
+};
+
+function delay(ms: number) {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
-async function launchBrowser(): Promise<Browser> {
-  const executablePath = findChromiumExec();
-  logger.info({ executablePath }, "Launching Puppeteer browser");
-  return puppeteer.launch({
-    headless: true,
-    executablePath,
-    args: [
-      "--no-sandbox",
-      "--disable-setuid-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-gpu",
-      "--no-first-run",
-      "--no-zygote",
-      "--single-process",
-      "--disable-extensions",
-    ],
-  });
+function jitter(base: number, variance = 0.4) {
+  return base + Math.random() * base * variance;
 }
 
 async function fetchGzippedXml(url: string): Promise<string> {
@@ -77,7 +54,6 @@ async function fetchGzippedXml(url: string): Promise<string> {
 
 interface SubSitemap {
   url: string;
-  lastmod: string;
 }
 
 async function getSitemapIndex(): Promise<SubSitemap[]> {
@@ -86,8 +62,7 @@ async function getSitemapIndex(): Promise<SubSitemap[]> {
   const sitemaps: SubSitemap[] = [];
   $("sitemap").each((_, el) => {
     const url = $("loc", el).first().text().trim();
-    const lastmod = $("lastmod", el).first().text().trim();
-    if (url) sitemaps.push({ url, lastmod });
+    if (url) sitemaps.push({ url });
   });
   return sitemaps;
 }
@@ -106,9 +81,10 @@ async function getListingIdsFromSitemap(sitemapUrl: string): Promise<string[]> {
 
 function parseAmount(str: string | null | undefined): string | null {
   if (!str) return null;
-  const cleaned = str.replace(/[,$\s/moa-zA-Z]/g, "");
+  // Remove currency symbols, commas, spaces, units like /mo USD etc.
+  const cleaned = str.replace(/[^0-9.]/g, "");
   const num = parseFloat(cleaned);
-  return isNaN(num) ? null : String(num);
+  return isNaN(num) || num === 0 ? null : String(num);
 }
 
 interface ParsedListing {
@@ -129,32 +105,33 @@ interface ParsedListing {
   listedAt: string | null;
 }
 
-function parseHtml(html: string, listingId: string, finalUrl: string): ParsedListing | null {
+function parseHtml(
+  html: string,
+  listingId: string,
+  finalUrl: string,
+): ParsedListing | null {
   const $ = cheerio.load(html);
 
-  // Parse JSON-LD structured data
-  let jsonLdData: Record<string, unknown> | null = null;
+  let product: Record<string, unknown> | undefined;
+  let webpage: Record<string, unknown> | undefined;
+
   $('script[type="application/ld+json"]').each((_, el) => {
-    if (jsonLdData) return;
+    if (product && webpage) return;
     try {
       const parsed = JSON.parse($(el).html() ?? "");
       const graph = parsed?.["@graph"] as Array<Record<string, unknown>>;
       if (graph) {
-        const product = graph.find((item) => item["@type"] === "Product");
-        const webpage = graph.find((item) => item["@type"] === "WebPage");
-        if (product || webpage) {
-          jsonLdData = { product, webpage };
-        }
+        product =
+          product ?? graph.find((item) => item["@type"] === "Product");
+        webpage =
+          webpage ?? graph.find((item) => item["@type"] === "WebPage");
       }
     } catch {
-      // skip malformed
+      /* skip */
     }
   });
 
-  if (!jsonLdData) return null;
-
-  const product = (jsonLdData as { product?: Record<string, unknown> }).product;
-  const webpage = (jsonLdData as { webpage?: Record<string, unknown> }).webpage;
+  if (!product && !webpage) return null;
 
   const offers = product?.offers as Record<string, unknown> | undefined;
   const askingPrice = offers?.price ? String(offers.price) : null;
@@ -169,13 +146,18 @@ function parseHtml(html: string, listingId: string, finalUrl: string): ParsedLis
     (webpage?.name as string | null) ||
     (product?.name as string | null) ||
     "Untitled";
-  const title = rawTitle.replace(/\s*—\s*.*$/, "").trim() || rawTitle.trim();
+  const title =
+    rawTitle
+      .replace(/\s*—\s*.*$/, "")
+      .replace(/\s*\|.*$/, "")
+      .trim() || rawTitle.trim();
+
   const listingUrl =
     (product?.url as string | null) ||
     (webpage?.url as string | null) ||
     finalUrl;
 
-  // Parse HTML metric cards
+  // Parse metric cards
   const metrics: Record<string, string> = {};
   $("div.tw-mr-8.tw-mb-5").each((_, el) => {
     const label = $(el)
@@ -190,23 +172,20 @@ function parseHtml(html: string, listingId: string, finalUrl: string): ParsedLis
   });
 
   const monthlyRevenue = parseAmount(
-    metrics["Monthly Revenue"] || metrics["Avg Monthly Revenue"] || null,
+    metrics["Monthly Revenue"] ?? metrics["Avg Monthly Revenue"] ?? null,
   );
   const monthlyProfit = parseAmount(
-    metrics["Monthly Profit"] || metrics["Avg Monthly Profit"] || null,
+    metrics["Monthly Profit"] ?? metrics["Avg Monthly Profit"] ?? null,
   );
   const monthlyPageviews = parseAmount(
-    metrics["Monthly Pageviews"] || metrics["Monthly Traffic"] || null,
+    metrics["Monthly Pageviews"] ?? metrics["Monthly Traffic"] ?? null,
   );
   const businessAge =
-    metrics["Site Age"] ||
-    metrics["Business Age"] ||
-    metrics["Age"] ||
-    null;
+    metrics["Site Age"] ?? metrics["Business Age"] ?? metrics["Age"] ?? null;
   const monetization =
-    metrics["Monetization"] ||
-    metrics["Revenue Sources"] ||
-    metrics["Revenue Type"] ||
+    metrics["Monetization"] ??
+    metrics["Revenue Sources"] ??
+    metrics["Revenue Type"] ??
     null;
 
   const productName = product?.name as string | null;
@@ -231,36 +210,62 @@ function parseHtml(html: string, listingId: string, finalUrl: string): ParsedLis
   };
 }
 
-async function fetchListingWithPuppeteer(
-  page: Page,
-  listingId: string,
-): Promise<ParsedListing | null> {
-  const url = `https://flippa.com/${listingId}`;
-  try {
-    const response = await page.goto(url, {
-      waitUntil: "domcontentloaded",
-      timeout: 20000,
-    });
-
-    if (!response) return null;
-    const status = response.status();
-    if (status === 404) return null;
-    if (status >= 500) return null;
-
-    const finalUrl = page.url();
-    const html = await page.content();
-    return parseHtml(html, listingId, finalUrl);
-  } catch (err) {
-    logger.debug(
-      { listingId, err: (err as Error).message },
-      "Failed to fetch listing",
-    );
-    return null;
-  }
+// Shared axios client with cookie jar behaviour via header forwarding
+function createClient(): AxiosInstance {
+  return axios.create({
+    timeout: 20000,
+    maxRedirects: 5,
+    headers: BROWSER_HEADERS,
+    responseType: "text",
+    validateStatus: (s) => s < 600,
+  });
 }
 
-async function delay(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
+async function fetchListingWithRetry(
+  client: AxiosInstance,
+  listingId: string,
+  cookies: string,
+): Promise<{ html: string | null; finalUrl: string; status: number }> {
+  const url = `https://flippa.com/${listingId}`;
+  const maxAttempts = 3;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const resp = await client.get<string>(url, {
+        headers: cookies ? { Cookie: cookies } : {},
+      });
+
+      if (resp.status === 404) return { html: null, finalUrl: url, status: 404 };
+      if (resp.status === 403 || resp.status === 429) {
+        if (attempt < maxAttempts) {
+          const wait = 30_000 * attempt; // 30s, 60s
+          logger.warn(
+            { listingId, status: resp.status, attempt, wait },
+            "Rate-limited — backing off",
+          );
+          await delay(wait);
+          continue;
+        }
+        return { html: null, finalUrl: url, status: resp.status };
+      }
+      if (resp.status >= 500)
+        return { html: null, finalUrl: url, status: resp.status };
+
+      const finalUrl =
+        (resp.request as { res?: { responseUrl?: string } })?.res
+          ?.responseUrl ?? url;
+      return { html: resp.data as string, finalUrl, status: resp.status };
+    } catch (err) {
+      if (attempt === maxAttempts) {
+        logger.debug(
+          { listingId, err: (err as Error).message },
+          "Fetch failed after retries",
+        );
+      }
+      await delay(jitter(5000));
+    }
+  }
+  return { html: null, finalUrl: url, status: 0 };
 }
 
 export async function runScrapeJob(
@@ -277,80 +282,95 @@ export async function runScrapeJob(
 
   let totalFound = 0;
   let totalNew = 0;
-  let browser: Browser | null = null;
+  const client = createClient();
 
   try {
-    // Step 1: Get sitemap index (all sitemaps share the same lastmod,
-    // so we keep the natural order from S3 which puts newest first)
+    // ── Step 1: Warm up — visit homepage to acquire session cookies ───────────
+    let cookies = "";
+    try {
+      logger.info({ jobId }, "Warming up session via Flippa homepage");
+      const warmup = await client.get<string>("https://flippa.com/", {
+        responseType: "text",
+      });
+      const setCookies = warmup.headers["set-cookie"];
+      if (setCookies) {
+        cookies = setCookies
+          .map((c: string) => c.split(";")[0])
+          .join("; ");
+      }
+      logger.info({ jobId, hasCookies: !!cookies }, "Warmup complete");
+    } catch (err) {
+      logger.warn({ err: (err as Error).message }, "Warmup request failed");
+    }
+    await delay(jitter(2000));
+
+    // ── Step 2: Get sitemap index ─────────────────────────────────────────────
     logger.info({ jobId }, "Fetching sitemap index from S3");
     const sitemaps = await getSitemapIndex();
+    logger.info({ jobId, totalSitemaps: sitemaps.length }, "Sitemap index loaded");
 
-    logger.info(
-      { jobId, totalSitemaps: sitemaps.length },
-      "Sitemap index loaded",
-    );
-
-    // Step 2: Use the FIRST N sitemaps (top of the index = most recently added
-    // listings with the highest numeric IDs), sampled at intervals for variety
+    // ── Step 3: Sample from the FIRST sitemaps (newest listings) ─────────────
+    // The sitemap index lists sitemaps from newest to oldest. We sample
+    // across the first 50 entries to get variety without hitting old/dead IDs.
     const POOL_SIZE = Math.min(50, sitemaps.length);
     const LISTINGS_PER_SITEMAP = 50;
     const spread = Math.max(1, Math.floor(POOL_SIZE / maxPages));
-
     const listingIds: string[] = [];
+
     for (let i = 0; i < maxPages; i++) {
       const idx = (i * spread) % POOL_SIZE;
       try {
         const ids = await getListingIdsFromSitemap(sitemaps[idx].url);
-        // Take the last N IDs (highest listing IDs = most recently created)
+        // Highest IDs = most recently added within this batch
         const sample = ids.slice(-LISTINGS_PER_SITEMAP);
         listingIds.push(...sample);
         logger.info(
-          {
-            jobId,
-            poolIdx: idx,
-            idsFound: ids.length,
-            sampled: sample.length,
-            totalIds: listingIds.length,
-          },
-          "Sub-sitemap fetched",
+          { jobId, poolIdx: idx, idsFound: ids.length, sampled: sample.length, totalIds: listingIds.length },
+          "Sub-sitemap sampled",
         );
         await delay(200);
       } catch (err) {
-        logger.warn(
-          { err: (err as Error).message },
-          "Failed to fetch sub-sitemap",
-        );
+        logger.warn({ err: (err as Error).message }, "Failed to fetch sub-sitemap");
       }
     }
 
     logger.info(
       { jobId, totalListingIds: listingIds.length },
-      "Starting to fetch listing pages via Puppeteer",
+      "Starting to fetch listing pages",
     );
 
-    // Step 3: Launch Puppeteer browser
-    browser = await launchBrowser();
-    const page = await browser.newPage();
-    await page.setUserAgent(USER_AGENT);
-    await page.setExtraHTTPHeaders({
-      "Accept-Language": "en-US,en;q=0.9",
-    });
+    // ── Step 4: Fetch and parse each listing ──────────────────────────────────
+    let consecutiveBlocks = 0;
 
-    // Warm up: visit the homepage so Cloudflare sets cookies
-    logger.info({ jobId }, "Warming up with homepage visit");
-    await page.goto("https://flippa.com/", {
-      waitUntil: "domcontentloaded",
-      timeout: 20000,
-    });
-    await delay(1500);
-
-    // Step 4: Fetch and parse listing pages
     for (const listingId of listingIds) {
       try {
-        const listing = await fetchListingWithPuppeteer(page, listingId);
+        const { html, finalUrl, status } = await fetchListingWithRetry(
+          client,
+          listingId,
+          cookies,
+        );
+
+        if (!html) {
+          if (status === 403 || status === 429) {
+            consecutiveBlocks++;
+            if (consecutiveBlocks >= 5) {
+              logger.warn(
+                { jobId, consecutiveBlocks },
+                "Too many consecutive blocks — pausing 2 minutes",
+              );
+              await delay(120_000);
+              consecutiveBlocks = 0;
+            }
+          }
+          await delay(jitter(1000));
+          continue;
+        }
+
+        consecutiveBlocks = 0;
+        const listing = parseHtml(html, listingId, finalUrl);
 
         if (!listing) {
-          await delay(500);
+          await delay(jitter(1000));
           continue;
         }
 
@@ -372,26 +392,22 @@ export async function runScrapeJob(
             .where(eq(listingsTable.flippaId, listing.flippaId));
         }
 
-        // Update progress every 10 listings
         if (totalFound % 10 === 0) {
           await db
             .update(scrapeJobsTable)
             .set({ listingsFound: totalFound, listingsNew: totalNew })
             .where(eq(scrapeJobsTable.id, jobId));
-          logger.info(
-            { jobId, totalFound, totalNew },
-            "Scrape progress update",
-          );
+          logger.info({ jobId, totalFound, totalNew }, "Scrape progress");
         }
 
-        // Polite delay between requests (1–2 seconds)
-        await delay(1000 + Math.random() * 1000);
+        // Polite 2–3 second delay between requests
+        await delay(jitter(2000, 0.5));
       } catch (err) {
         logger.warn(
           { listingId, err: (err as Error).message },
           "Error processing listing",
         );
-        await delay(1000);
+        await delay(jitter(2000));
       }
     }
 
@@ -409,7 +425,6 @@ export async function runScrapeJob(
   } catch (err) {
     const msg = (err as Error).message;
     logger.error({ jobId, err: msg }, "Scrape job failed");
-
     await db
       .update(scrapeJobsTable)
       .set({
@@ -420,9 +435,5 @@ export async function runScrapeJob(
         error: msg,
       })
       .where(eq(scrapeJobsTable.id, jobId));
-  } finally {
-    if (browser) {
-      await browser.close().catch(() => {});
-    }
   }
 }
